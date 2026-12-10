@@ -1,130 +1,141 @@
 # FixFSRVI
 
-A patch set for [LarpCity](https://github.com/larpcity/larp) that fixes the ghosting of
-the player's car under **FSR 3.1 frame generation**.
+Fixes the **car ghosting of FSR 3.1 frame generation** in
+[LarpCity](https://github.com/larpcity/larp): the cut-off bumper, the smeared road under the car
+and the broken, flickering shadow.
 
-It is not a program of its own. The fix lives inside LarpCity's frame generation code, so
-this repository holds the new files, a small patch for the files they hook into, and a
-script that applies both to a LarpCity source tree.
+![Before and after](docs/before-after-wide.jpg)
 
-## The problem
+> **No shader recompile.** Your existing shader and pipeline cache stay valid; nothing here
+> touches what the cache key is made of. [Details](#no-shader-recompile)
 
-In a chase camera the car stays still on screen while the road streams under it. FSR 3.1
-frame generation has no idea which pixels are the car, so in the generated frames it drags
-the car's colour across the road above and below the car, draws the car's sun shadow twice
-along its edge, and the shadow flickers at speed.
+## What you get
 
-## What the patch does
+| | Before | After |
+|---|---|---|
+| Car bumper and exhaust | cut off by a hard horizontal line | whole |
+| Road under and behind the car | smeared, blocky | clean |
+| Car shadow | stair-stepped, doubled edge | smooth |
 
-1. **Car mask** (`fgcar/mask.rs`, `mask.hlsl`): each frame the car is marked in a
-   distortion field that AMD's generator already accepts as an input.
-2. **Patched AMD passes** (`ffx/`, `patches/fsr3-*.patch`, `fgcar/swap.rs`): AMD's
-   disocclusion and interpolation passes are swapped for patched builds while the FSR
-   context is made. They are found by the DXBC checksums of the passes in AMD's shipped
-   `amd_fidelityfx_framegeneration_dx12.dll` 4.0.2.4555 (FidelityFX SDK v2.4.0). Road the
-   car hid in one real frame then takes its colour from the other real frame, and the shadow
-   is no longer drawn twice.
-3. **Vehicle pass** (`fgcar/compose.rs`, `compose.hlsl`): after AMD's generation of the
-   one frame in between, our own halfway picture, made from both real frames, is laid over
-   it around the player's car and its sun shadow. The shadow is the title's own sun shadow
-   mask, noted when its pass is dispatched (`draw.rs`). While the player is on foot the pass
-   skips its work on the GPU.
+More pictures: [2](docs/before-after-2.jpg), [3](docs/before-after-3.jpg), [1](docs/before-after-1.jpg).
 
-## Limits
+**About these pictures.** They are real frames captured in the game (a red car on a highway).
+*Before* is the frame FSR 3.1 generated, as captured. *After* is the same frame with this
+patch's vehicle pass run over it, offline, on a GPU, with this repository's code (patched onto
+v1.3.0). It is the same input, so the difference is only the patch. They are not a recording of
+the patched game; that has not been done.
 
-* **FSR 3.1's generator only.** FSR 4's ML generator, DLSS frame generation and the other
-  backends are left alone.
-* **The player's own car.** Other vehicles and pedestrians are left to AMD's generator.
-  Motorcycles may be taken for a player on foot; this is not verified. First person and
-  very thin objects close to the camera are not verified either.
-* **Cost.** On the author's machine (RX 7600M XT over Thunderbolt 3) the vehicle pass takes
-  about 4 ms of GPU time per generated frame while driving, about 0.6 ms on foot, and
-  about 70 to 80 MB of video memory (an estimate).
-* **Tested only on the author's machine.** The code was extracted from the build the author
-  plays (a LarpCity 1.2.4 based build with some later changes ported). The patch applies to
-  LarpCity **v1.3.0**, compiles there without warnings, and its `fgcar` unit tests pass
-  (see [Verification](#verification)). It has not been played on a v1.3.0 based build.
-* The screen-edge fade that the author's build also has (`LARP_FG_EDGE_FIX`) is **not**
-  part of this patch set. The car shadow patch is written on top of the fade's patch, so
-  the fade's source stays in `ffx/` (`patches/fsr3-edge-fade.patch`), but it is built with
-  `LARP_NO_EDGE_FADE=1`, which turns it off.
+## Install (3 steps)
 
-An earlier form of this work was sent to LarpCity as
-[larpcity/larp#4130](https://github.com/larpcity/larp/pull/4130) and
-[larpcity/larp#4132](https://github.com/larpcity/larp/pull/4132). Neither is merged.
+Needs Windows, the Rust toolchain LarpCity names, Visual Studio Build Tools and a Windows SDK
+(it has `dxc.exe`; `build.rs` uses it for AMD's patched passes, and the game's shaders are not
+involved).
 
-## Switches
+```powershell
+# 1. get LarpCity v1.3.0 and this patch
+git clone https://github.com/larpcity/larp
+git -C larp checkout v1.3.0
+git clone https://github.com/P2xe1/FixFSRVI
 
-All on by default; set a variable to `0` (or `off`, `false`, `no`) to turn it off.
+# 2. apply it (add -Check to only test whether it applies)
+.\FixFSRVIpply.ps1 -Larp .\larp
 
-| Variable | What it does |
-|---|---|
-| `LARP_FG_CAR_FIX` | The car mask and the patched disocclusion and interpolation passes. |
-| `LARP_FG_CAR_SHADOW` | With the car fix: the shadow's guess in the interpolation pass. Left out while the vehicle pass is on and one frame is generated, as the vehicle pass handles the shadow itself. |
-| `LARP_FG_CAR_ALL` | With the car fix: every vehicle is marked in the mask, not only the player's car. |
-| `LARP_FG_VEHICLE_PASS` | The vehicle pass over AMD's generated frame. |
+# 3. build as usual
+cd larp
+cargo build --release -p larp --locked
+```
 
-`play.log` says what is on and whether AMD's passes were found:
+Play with frame generation on and the generator set to FSR. It is on by default; `play.log`
+says so:
 
 ```
 FSR frame generation fixes: AMD's passes swapped for ours
 FSR frame generation vehicle pass: running (said once)
 ```
 
-If the first line is a warning that the passes were not found, the FSR runtime is not the
-version the checksums were taken from, and the fix stays off.
+To take it out again, check the tree out fresh (`git -C larp checkout . ; git -C larp clean -fd`).
 
-## Using it
+## Settings
 
-You need Windows, the Rust toolchain LarpCity names (`rust-toolchain.toml`), Visual Studio
-Build Tools, and a Windows SDK with `dxc.exe` and `dxil.dll` side by side (`build.rs`
-compiles the patched passes; set `DXC` to name another compiler). Then:
+All on by default. Set a variable to `0` to turn that part off.
 
-```powershell
-git clone https://github.com/larpcity/larp
-git -C larp checkout v1.3.0
-git clone https://github.com/P2xe1/FixFSRVI
-.\FixFSRVI\apply.ps1 -Larp .\larp
-cd larp
-cargo build --release -p larp --locked
-```
+| Variable | What it does |
+|---|---|
+| `LARP_FG_CAR_FIX` | Marks the car and swaps AMD's disocclusion and interpolation passes for patched ones. |
+| `LARP_FG_CAR_SHADOW` | With the car fix: the shadow's part of the interpolation pass. |
+| `LARP_FG_CAR_ALL` | With the car fix: marks every vehicle, not only the player's. |
+| `LARP_FG_VEHICLE_PASS` | Lays our own halfway picture over AMD's frame around the car and its shadow. |
 
-`apply.ps1` checks that the tree is the commit in `BASE`, copies `new-files\` over it and
-applies `patches\0001-larp-hooks.patch`. `-Check` only tests whether the patch would apply.
+## No shader recompile
 
-If you build a LarpCity tree that is not `v1.3.0` the patch may need hand work around
-`dlssfg.rs`, which changes often.
+* **The game's shaders are not touched.** The cache key is built from the shader
+  translator's sources, `shader_cache.rs`, the translation limits and a few switches. This
+  patch edits `build.rs`, `dlssfg.rs`, `draw.rs`, `fsrfg.rs`, `lib.rs` and
+  `.gitattributes` and adds the `fgcar` module and the FidelityFX files; none of them is
+  an input of the key. If you reach a LarpCity version whose own key changed, that
+  recompile comes from that version, not from this patch.
+* **AMD's frame-generation passes** are built once, when you build larp (`dxc`).
+* **The vehicle pass** has about thirty small shaders of its own, built in the background
+  the first time frame generation runs after each start, in a second or two. They are not
+  part of the game's cache.
 
-### What is in the repository
+## Limits
+
+* **FSR 3.1's generator only.** FSR 4's ML generator, DLSS frame generation and the other
+  backends are left alone. It needs the `amd_fidelityfx_framegeneration_dx12.dll` 4.0.2.4555
+  LarpCity ships (AMD's passes are found by their checksums); with another one the fix stays
+  off and `play.log` says so.
+* **The player's own car.** Other vehicles and pedestrians are left to AMD's generator.
+  Motorcycles may be taken for a player on foot, and first person is not verified.
+* **Cost.** On the author's machine (RX 7600M XT over Thunderbolt 3): about 3 to 4 ms of GPU time
+  per generated frame while driving, about 0.6 ms on foot, roughly 70 to 80 MB of video
+  memory (an estimate).
+* **Tested on one machine.** The code comes from the build the author plays (LarpCity 1.2.4
+  based, with later changes ported). It applies to **v1.3.0**, compiles there without
+  warnings and its unit tests pass, but it has not been played on a v1.3.0 build.
+* **No screen-edge fade.** The author's build also fades the screen's edges; that is not
+  part of this patch set (see [How it works](#how-it-works)).
+
+An earlier form of this work went to LarpCity as
+[#4130](https://github.com/larpcity/larp/pull/4130) and
+[#4132](https://github.com/larpcity/larp/pull/4132). Neither is merged.
+
+## How it works
+
+1. **Car mask** (`fgcar/mask.rs`): each frame the car is marked in a distortion field that
+   AMD's generator already accepts as an input.
+2. **Patched AMD passes** (`ffx/`, `patches/fsr3-*.patch`, `fgcar/swap.rs`): while the FSR
+   context is made, AMD's disocclusion and interpolation passes are swapped for patched
+   builds of FidelityFX SDK v2.4.0 files. Road the car hid in one real frame takes its colour
+   from the other real frame, and the shadow is no longer drawn twice.
+3. **Vehicle pass** (`fgcar/compose.rs`): after AMD's frame is made, our own halfway picture
+   from both real frames is laid over it around the car and its sun shadow. The shadow is the
+   title's own sun-shadow mask, noted when its pass is dispatched (`draw.rs`). On foot the
+   pass skips its work on the GPU.
+
+The car shadow patch is written on top of AMD-edge-fade patch, so `fsr3-edge-fade.patch`
+stays in `ffx/`, but the pass is built with `LARP_NO_EDGE_FADE=1`, which turns the fade off.
 
 | Path | What |
 |---|---|
-| `new-files/crates/larp-gpu/src/fgcar/` | The module: `mask`, `compose`, `swap` and the tests. |
-| `new-files/crates/larp-gpu/ffx/` | The thirteen FidelityFX SDK v2.4.0 files the patched passes are built from, patches applied (MIT, AMD). |
-| `new-files/patches/` | The three patches that make those files from the SDK. |
-| `new-files/tools/vendor-ffx-fg-sources.ps1` | Rewrites `ffx/` from an SDK v2.4.0 checkout and the patches. |
-| `patches/0001-larp-hooks.patch` | The edits to existing LarpCity files: `build.rs`, `dlssfg.rs`, `draw.rs`, `fsrfg.rs`, `lib.rs`, `.gitattributes`. |
+| `new-files/crates/larp-gpu/src/fgcar/` | The module and its tests. |
+| `new-files/crates/larp-gpu/ffx/` | The thirteen FidelityFX SDK v2.4.0 files the patched passes are built from (MIT, AMD). |
+| `new-files/patches/`, `new-files/tools/` | The patches that make them, and the script that applies them to an SDK checkout. |
+| `patches/0001-larp-hooks.patch` | The edits to existing LarpCity files. |
 | `BASE` | The LarpCity commit the patch was made against. |
 
 ## Verification
 
-On a clean checkout of `v1.3.0` (`f2d29fe`) with this patch set applied by `apply.ps1`
-(Windows, Rust 1.98.1):
+On a clean `v1.3.0` checkout (`f2d29fe`) with `apply.ps1` applied (Windows, Rust 1.98.1):
 
 * `cargo check -p larp-gpu --lib --tests --locked`: no errors, no warnings.
-* `cargo test -p larp-gpu --lib fgcar`: 3 passed, 1 ignored. The three check that the
-  patched passes are signed DXIL containers, that each pass is swapped only when asked, and
-  that the car's mark in the field moves no lookup. The ignored one runs the vehicle pass on
-  a captured frame on a real GPU and needs capture files that are not part of this
-  repository.
-* The full `cargo build --release` and a run of the game were **not** done on the v1.3.0
-  tree.
+* `cargo test -p larp-gpu --lib fgcar`: 3 passed, 1 ignored (it needs a real GPU and capture
+  files that are not part of this repository).
+* A full release build and a run of the game were **not** done on the v1.3.0 tree.
 
 ## Licence
 
-LarpCity is GPL-3.0-or-later, and so is this work (see `LICENSE`). The files under
-`new-files/crates/larp-gpu/ffx/` are AMD's FidelityFX SDK, MIT licensed, and keep their
-notice (see `NOTICE.md`).
-
-This project has no game files, code or assets and is not affiliated with LarpCity, AMD or
-the developer or publisher of any game.
+LarpCity is GPL-3.0-or-later and so is this work (`LICENSE`). The files under
+`new-files/crates/larp-gpu/ffx/` are AMD's FidelityFX SDK, MIT licensed, with their notice
+kept (`NOTICE.md`). No game files, code or assets are included, and this project is not
+affiliated with LarpCity, AMD or the developer or publisher of any game.
