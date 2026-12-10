@@ -1,0 +1,514 @@
+diff --git a/.gitattributes b/.gitattributes
+index 3ecf779..945f6af 100644
+--- a/.gitattributes
++++ b/.gitattributes
+@@ -2,3 +2,7 @@
+ # Keep cache keys stable across Git checkout settings.
+ crates/larp-shader/src/**/*.rs text eol=lf
+ crates/larp-gpu/src/shader_cache.rs text eol=lf
++# AMD's SDK sources are CRLF: the patch applies to them byte for byte.
++patches/*.patch -text
++# The patched sources tools/vendor-ffx-fg-sources.ps1 writes: kept as written.
++crates/larp-gpu/ffx/Kits/** -text
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index 4bcf1d9..d24666b 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -1,5 +1,13 @@
+ //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
+ //! `src/texheap.rs`. Only a Windows target has D3D12.
++//!
++//! Compiles the frame-interpolation passes `src/fgcar/swap.rs` swaps in, from the patched
++//! FidelityFX sources in `ffx/` (its `README.md`), into `OUT_DIR`. The compiler is dxc: the
++//! one `DXC` names, else on a Windows host the newest of the Windows Kits, else `dxc` on the
++//! path; `dxil.dll` must be beside it so the output is signed, as drivers refuse unsigned DXIL.
++
++use std::path::{Path, PathBuf};
++use std::process::Command;
+ 
+ fn main() {
+     println!("cargo:rerun-if-changed=d3d12ma");
+@@ -9,6 +17,7 @@ fn main() {
+     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
+     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
+     println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
++    passes();
+     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+         return;
+     }
+@@ -21,3 +30,80 @@ fn main() {
+         .warnings(false)
+         .compile("larp_d3d12ma");
+ }
++
++/// The same search as `apps/larp/build.rs`.
++fn dxc() -> PathBuf {
++    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
++        return named.into();
++    }
++    #[cfg(windows)]
++    {
++        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
++        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
++            .into_iter()
++            .flatten()
++            .flatten()
++            .map(|version| version.path().join("x64").join("dxc.exe"))
++            .filter(|exe| exe.is_file())
++            .collect();
++        found.sort();
++        if let Some(newest) = found.pop() {
++            return newest;
++        }
++    }
++    "dxc".into()
++}
++
++/// Output, shader (`ffx_frameinterpolation_<shader>.hlsl`), extra define.
++const PASSES: [(&str, &str, Option<&str>); 3] = [
++    ("disocclusion.dxil", "disocclusion_mask_pass", None),
++    ("disocclusion-inverted.dxil", "disocclusion_mask_pass", Some("FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1")),
++    ("interpolation-no-edge.dxil", "pass", Some("LARP_NO_EDGE_FADE=1")),
++];
++
++fn passes() {
++    let fsr3 = Path::new(env!("CARGO_MANIFEST_DIR")).join("ffx/Kits/FidelityFX/framegeneration/fsr3");
++    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
++    println!("cargo:rerun-if-changed=ffx");
++    println!("cargo:rerun-if-env-changed=DXC");
++    let compiler = dxc();
++    let failed: Vec<String> = std::thread::scope(|scope| {
++        let jobs: Vec<_> = PASSES
++            .iter()
++            .map(|&(name, shader, define)| {
++                let (fsr3, to, compiler) = (&fsr3, out.join(name), &compiler);
++                scope.spawn(move || compile(compiler, fsr3, shader, define, &to).map_err(|e| format!("{name}: {e}")))
++            })
++            .collect();
++        jobs.into_iter().filter_map(|job| job.join().unwrap().err()).collect()
++    });
++    assert!(failed.is_empty(), "frame-interpolation passes:\n{}", failed.join("\n"));
++}
++
++fn compile(dxc: &Path, fsr3: &Path, shader: &str, define: Option<&str>, to: &Path) -> Result<(), String> {
++    let mut command = Command::new(dxc);
++    command.args(["-nologo", "-T", "cs_6_2", "-E", "CS", "-O3", "-HV", "2018", "-Qstrip_rootsignature"]);
++    command.args(["-DFFX_GPU=1", "-DFFX_HLSL=1", "-DFFX_HALF=0"]);
++    if let Some(define) = define {
++        command.arg(format!("-D{define}"));
++    }
++    let run = command
++        .arg("-I")
++        .arg(fsr3.join("include/gpu"))
++        .arg("-Fo")
++        .arg(to)
++        .arg(fsr3.join(format!("internal/shaders/ffx_frameinterpolation_{shader}.hlsl")))
++        .output()
++        .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
++    if !run.status.success() {
++        return Err(String::from_utf8_lossy(&run.stderr).into_owned());
++    }
++    let bytes = std::fs::read(to).map_err(|e| format!("{}: {e}", to.display()))?;
++    if bytes.get(..4) != Some(b"DXBC") {
++        return Err("not a DXBC container".into());
++    }
++    if bytes[4..20].iter().all(|&b| b == 0) {
++        return Err(format!("unsigned (zero checksum): no dxil.dll beside {}", dxc.display()));
++    }
++    Ok(())
++}
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index c2469de..36ba25f 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1300,6 +1300,10 @@ struct Presenting {
+     /// Every picture [`Self::show`] presents, from the title's present (the first generated
+     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
+     meter: ShownMeter,
++    /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
++    car: Option<crate::fgcar::mask::Mask>,
++    /// The vehicle pass over FSR's generated frame ([`crate::fgcar::compose`]).
++    vehicle: Option<crate::fgcar::compose::Compose>,
+ }
+ 
+ // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
+@@ -1338,6 +1342,8 @@ impl Presenting {
+             failures: 0,
+             anchor: None,
+             meter: ShownMeter::new(),
++            car: None,
++            vehicle: None,
+         })
+     }
+ 
+@@ -1579,6 +1585,91 @@ impl Presenting {
+     }
+ }
+ 
++/// Records the car's marks into `list` ([`crate::fgcar`]) and returns the
++/// distortion field. A mask of another render size moves to `old`, to be kept
++/// until the list has run.
++fn car_field<'a>(
++    car: &'a mut Option<crate::fgcar::mask::Mask>,
++    old: &mut Option<crate::fgcar::mask::Mask>,
++    list: &ID3D12GraphicsCommandList,
++    inputs: &Inputs,
++    reset: bool,
++    shadow: bool,
++) -> Option<&'a ID3D12Resource> {
++    static SAID: AtomicBool = AtomicBool::new(false);
++    let said = |why: &String| {
++        if !SAID.swap(true, Relaxed) {
++            tracing::warn!("FSR frame generation car fix: no car mask ({why})");
++        }
++    };
++    if car.as_ref().is_some_and(|c| c.size() != inputs.render) {
++        *old = car.take();
++    }
++    if car.is_none() {
++        *car = crate::fgcar::mask::Mask::new(inputs.render).inspect_err(said).ok();
++    }
++    let from = crate::fgcar::mask::Inputs {
++        depth: &inputs.copies.depth,
++        vectors: &inputs.copies.vectors,
++        render: inputs.render,
++        vectors_size: inputs.vectors_size,
++        vectors_scale: inputs.vectors_scale,
++        depth_inverted: inputs.depth_inverted,
++        reset,
++        shadow,
++        fov: inputs.fov,
++    };
++    car.as_mut()?.record(list, &from).inspect_err(said).ok()
++}
++
++/// The vehicle pass over the generated frame ([`crate::fgcar::compose`]). One
++/// that no longer serves moves to `old`, to be kept until the list has run.
++fn vehicle_pass(
++    pass: &mut Option<crate::fgcar::compose::Compose>,
++    old: &mut Vec<crate::fgcar::compose::Compose>,
++    list: &ID3D12GraphicsCommandList,
++    frame: &crate::fgcar::compose::Frame,
++) {
++    static SAID: AtomicBool = AtomicBool::new(false);
++    let said = |why: &String| {
++        if !SAID.swap(true, Relaxed) {
++            tracing::warn!("FSR frame generation vehicle pass: not run ({why}) (said once)");
++        }
++    };
++    // Until its programs are built, AMD's frame goes out as it is.
++    if !crate::fgcar::compose::prepared() {
++        return;
++    }
++    if pass.as_ref().is_some_and(|p| !p.fits(frame)) {
++        old.extend(pass.take());
++    }
++    if pass.is_none() {
++        // One that could not be made (the card out of memory, say) is not
++        // tried again at every present.
++        static FAILED_AT: Mutex<Option<Instant>> = Mutex::new(None);
++        let mut failed_at = held(&FAILED_AT);
++        if failed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
++            return;
++        }
++        *pass = crate::fgcar::compose::Compose::new(frame).inspect_err(said).ok();
++        *failed_at = pass.is_none().then(Instant::now);
++    }
++    let Some(running) = pass.as_mut() else { return };
++    match running.record(list, frame) {
++        Ok(true) => {
++            static RUNNING: AtomicBool = AtomicBool::new(false);
++            if !RUNNING.swap(true, Relaxed) {
++                tracing::info!("FSR frame generation vehicle pass: running (said once)");
++            }
++        }
++        Ok(false) => {}
++        Err(why) => {
++            said(&why);
++            old.extend(pass.take());
++        }
++    }
++}
++
+ /// Makes the feature `made` names (NGX's on `list`).
+ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
+     let _zone = larp_tracy::zone!("frame generation: make the feature");
+@@ -2137,6 +2228,9 @@ pub(crate) fn present(
+     p.catch_up(host);
+     p.window = (window, format);
+     TITLE_FRAMES.fetch_add(1, Relaxed);
++    // For the vehicle pass: never reset, as `TITLE_FRAMES` is by the report.
++    static NUMBERED: AtomicU64 = AtomicU64::new(0);
++    let number = NUMBERED.fetch_add(1, Relaxed);
+     let now = Instant::now();
+     if let Some(last) = p.last.replace(now) {
+         p.step = now.duration_since(last);
+@@ -2222,6 +2316,12 @@ pub(crate) fn present(
+     // The colour without the interface is only wanted where the interface is no
+     // plane of the present ([`crate::hudless`]).
+     let hudless = if over.is_empty() { hudless } else { None };
++    let mut car = p.car.take();
++    let mut car_old = None;
++    let mut vehicle = p.vehicle.take();
++    let mut vehicle_old = Vec::new();
++    // The sun shadow written for this frame, if it was.
++    let shadow_mask = crate::fgcar::compose::take_shadow(inputs.render);
+     let ran = p.run(host, CARD_KEPT, |list, zones| {
+         if feature.is_none() {
+             made = Some(make_feature(list, wanted).map(Arc::new));
+@@ -2301,6 +2401,16 @@ pub(crate) fn present(
+                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                             }
+                         });
++                        let distortion = if context.patched.disocclusion {
++                            // AMD's interpolation pass would misread the shadow's mark.
++                            // The vehicle pass handles the shadow itself.
++                            let shadow = context.patched.interpolation
++                                && crate::fgcar::shadow_on()
++                                && !(crate::fgcar::vehicle_on() && pictures.generated.len() == 1);
++                            car_field(&mut car, &mut car_old, list, &inputs, reset, shadow)
++                        } else {
++                            None
++                        };
+                         let [right, up, forward, position] = view.axes();
+                         let frame = crate::fsrfg::Frame {
+                             swap_chain,
+@@ -2322,8 +2432,32 @@ pub(crate) fn present(
+                             right,
+                             forward,
+                             hudless: hudless.as_ref(),
++                            distortion,
+                         };
+                         failure = context.generate(list, &frame).err();
++                        // One generated frame, halfway: our vehicles over it.
++                        if failure.is_none() && pictures.generated.len() == 1 && crate::fgcar::vehicle_on() {
++                            let frame = crate::fgcar::compose::Frame {
++                                color: &pictures.kept,
++                                generated: &pictures.generated[0],
++                                depth: &inputs.copies.depth,
++                                vectors: &inputs.copies.vectors,
++                                hudless: hudless.as_ref(),
++                                shadow: shadow_mask
++                                    .as_deref()
++                                    .map_or(crate::fgcar::compose::Shadow::None, crate::fgcar::compose::Shadow::Title),
++                                size,
++                                render: inputs.render,
++                                vectors_size: inputs.vectors_size,
++                                vectors_scale: inputs.vectors_scale,
++                                depth_inverted: inputs.depth_inverted,
++                                planes: inputs.planes,
++                                fov: inputs.fov,
++                                reset,
++                                number,
++                            };
++                            vehicle_pass(&mut vehicle, &mut vehicle_old, list, &frame);
++                        }
+                         if let (None, Some(bare)) = (&failure, bare) {
+                             let generated = &pictures.generated[..1];
+                             if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+@@ -2368,8 +2502,11 @@ pub(crate) fn present(
+             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+         }
+     });
++    p.car = car;
++    p.vehicle = vehicle;
+     // What the list names, until it has run.
+-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
++    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old)));
++    p.retire(Box::new((vehicle_old, shadow_mask)));
+     match made {
+         Some(Some(new)) => {
+             if let Some(old) = p.feature.replace(new) {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 9d31037..5bcf7ce 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4342,6 +4342,7 @@ impl State {
+             // SAFETY: an open list with everything set.
+             _ => unsafe { list.list.Dispatch(x, y, z) },
+         }
++        self.shadow_check(p);
+         #[cfg(feature = "diagnostics")]
+         crate::passrec::after(list, recorded);
+         #[cfg(feature = "diagnostics")]
+@@ -4349,6 +4350,35 @@ impl State {
+         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+     }
+ 
++    /// After a dispatch of the title's sun-shadow pass: the mask it wrote is
++    /// noted for the vehicle pass of frame generation (`crate::fgcar::compose`).
++    fn shadow_check(&self, p: &HostPipeline) {
++        use crate::fgcar::compose;
++        let Some(stage) = p.stages.first() else { return };
++        if !compose::wants(&stage.shader.hash) {
++            return;
++        }
++        let entry = compose::SHADOW_ENTRY;
++        let roots = self.roots_ref(true);
++        for plan in &stage.plan.tables {
++            let Some(&Root::Table(table)) = roots.get(usize::from(plan.slot)) else {
++                continue;
++            };
++            if !matches!(plan.named.get(entry as usize), Some(Some(larp_shader::ResourceType::Uav))) {
++                continue;
++            }
++            let Some(view) = crate::descriptor::view(table + u64::from(entry) * 32) else {
++                continue;
++            };
++            if !matches!(view, View::Unordered(..)) {
++                continue;
++            }
++            if let Some(copy) = crate::descriptor::host::TextureSide::of(&view, false).copy {
++                compose::shadow_written(&copy);
++            }
++        }
++    }
++
+     /// With the pass recorder on (`crate::passrec`), before an execution of
+     /// the bound pipeline (`what`: the command as recorded): what it reads
+     /// is recorded, and what [`crate::passrec::after`] copies of what it
+@@ -7096,6 +7126,7 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+         if kind == DISPATCH {
++            self.shadow_check(p);
+             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+         } else {
+             DRAWN.fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/fsrfg.rs b/crates/larp-gpu/src/fsrfg.rs
+index 32fc01f..87eb0a4 100644
+--- a/crates/larp-gpu/src/fsrfg.rs
++++ b/crates/larp-gpu/src/fsrfg.rs
+@@ -128,6 +128,15 @@ struct Configure {
+     frame: u64,
+ }
+ 
++/// `ffxConfigureDescFrameGenerationRegisterDistortionFieldResource`.
++#[repr(C)]
++struct RegisterDistortion {
++    header: Header,
++    resource: Resource,
++}
++
++const REGISTER_DISTORTION: u64 = 0x0002_0008;
++
+ /// `ffxDispatchDescFrameGenerationPrepareV2`.
+ #[repr(C)]
+ struct Prepare {
+@@ -186,6 +195,8 @@ const _: () = {
+     assert!(std::mem::size_of::<Resource>() == 48);
+     assert!(std::mem::size_of::<CreateDesc>() == 40);
+     assert!(std::mem::size_of::<Configure>() == 144);
++    assert!(std::mem::size_of::<RegisterDistortion>() == 64);
++    assert!(std::mem::offset_of!(RegisterDistortion, resource) == 16);
+     assert!(std::mem::size_of::<Prepare>() == 232);
+     assert!(std::mem::size_of::<Generate>() == 312);
+ };
+@@ -225,6 +236,8 @@ pub(crate) struct Context {
+     pub(crate) provider: String,
+     /// The card memory it took, in bytes (0: not said).
+     pub(crate) memory: u64,
++    /// Its passes that are ours ([`crate::fgcar`]).
++    pub(crate) patched: crate::fgcar::swap::Passes,
+ }
+ 
+ // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
+@@ -279,6 +292,8 @@ pub(crate) struct Frame<'a> {
+     /// The colour without the interface (`crate::hudless`), read by the
+     /// configuration; none: the input stays empty.
+     pub hudless: Option<&'a ID3D12Resource>,
++    /// The car's marks ([`crate::fgcar`]), in a non-pixel shader read state.
++    pub distortion: Option<&'a ID3D12Resource>,
+ }
+ 
+ impl Context {
+@@ -317,14 +332,25 @@ impl Context {
+             let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+             Ok((result, handle))
+         };
+-        // AMD's runtime only: DittoSR's answers no version query.
+-        let pinned = if matches!(library, ffx::Library::Amd) { pinned_version(library) } else { None };
+-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+-        if pinned.is_some() && (result != OK || handle.is_null()) {
+-            // The pin refused: the runtime's own pick, as without the switch.
+-            tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
+-            (result, handle) = create(None)?;
+-        }
++        let wanted = crate::fgcar::wanted();
++        let host = crate::host::host().filter(|_| library == ffx::Library::Amd && wanted.any());
++        // The runtime makes its pipelines in these calls: ours are swapped in while they run.
++        let creation = || -> Result<(u32, ffx::Context), String> {
++            // AMD's runtime only: DittoSR's answers no version query.
++            let pinned = if matches!(library, ffx::Library::Amd) { pinned_version(library) } else { None };
++            let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
++            if pinned.is_some() && (result != OK || handle.is_null()) {
++                // The pin refused: the runtime's own pick, as without the switch.
++                tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
++                (result, handle) = create(None)?;
++            }
++            Ok((result, handle))
++        };
++        let (made, swapped) = match &host {
++            Some(host) => crate::fgcar::swap::creating(&host.device, flags & DEPTH_INVERTED != 0, wanted, creation),
++            None => (creation(), Default::default()),
++        };
++        let (result, mut handle) = made?;
+         if result != OK || handle.is_null() {
+             return Err(format!("the context could not be made (FidelityFX {result})"));
+         }
+@@ -337,7 +363,15 @@ impl Context {
+         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
+         // SAFETY: a context the runtime made; it writes the usage.
+         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
+-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory })
++        if host.is_some() {
++            let shadow = crate::fgcar::shadow_on();
++            if swapped.interpolation && (swapped.disocclusion || !wanted.car) {
++                tracing::info!(provider, ?wanted, shadow, "FSR frame generation fixes: AMD's passes swapped for ours");
++            } else {
++                tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
++            }
++        }
++        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched: swapped })
+     }
+ 
+     /// Records the generation of the frame before `f`'s picture on `list`;
+@@ -347,7 +381,11 @@ impl Context {
+         let frame = self.next.fetch_add(1, Relaxed);
+         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
+         let mut handle = self.handle;
+-        let configure = Configure {
++        let mut distortion = f.distortion.map(|field| RegisterDistortion {
++            header: Header::new(REGISTER_DISTORTION),
++            resource: ffx::resource(field, ffx::STATE_COMPUTE_READ),
++        });
++        let mut configure = Configure {
+             header: Header::new(ffx::CONFIGURE_FRAMEGENERATION),
+             swap_chain: f.swap_chain,
+             present_callback: std::ptr::null(),
+@@ -362,8 +400,11 @@ impl Context {
+             rect,
+             frame,
+         };
+-        // SAFETY: a context the runtime made and a description that lives
+-        // until the call returns.
++        if let Some(d) = &mut distortion {
++            configure.header.next = &mut d.header;
++        }
++        // SAFETY: a context the runtime made and a chain of descriptions that
++        // live until the call returns.
+         let result = unsafe { (api.configure)(&mut handle, &configure.header) };
+         if result != OK {
+             return Err(format!("configuring returned FidelityFX {result}"));
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 13d15ba..64a58ac 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -58,6 +58,7 @@ pub mod mfg;
+ pub mod slfg;
+ pub mod ffx;
+ pub mod fsr;
++mod fgcar;
+ mod fsrfg;
+ mod mvfg;
+ pub mod capture;

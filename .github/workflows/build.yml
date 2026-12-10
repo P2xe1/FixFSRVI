@@ -1,0 +1,151 @@
+name: build
+
+# Builds a FixFSRVI release for every new LarpCity release (Windows AMD build) by itself:
+#   * every 3 hours it looks for LarpCity releases that have no FixFSRVI release yet,
+#   * applies the patch to that version's source, builds it, runs the fgcar tests,
+#   * publishes FixFSRVI-<version>-amd.zip as a pre-release of this repository.
+# If the patch no longer applies or the build fails, it opens an issue instead.
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'LarpCity release tag to build (empty: whatever is new)'
+        required: false
+        type: string
+      force:
+        description: 'Build it again even if it was released before (replaces that release)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.detect.outputs.matrix }}
+      any: ${{ steps.detect.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: detect
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          $extra = @()
+          if ($env:WANTED_TAG) { $extra += @('-Tag', $env:WANTED_TAG) }
+          if ($env:FORCE -eq 'true') { $extra += '-Force' }
+          ./tools/detect-upstream.ps1 @extra
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.any == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      issues: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix: ${{ fromJSON(needs.detect.outputs.matrix) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CARGO_TERM_COLOR: always
+      UP_TAG: ${{ matrix.upstream_tag }}
+      ASSET: ${{ matrix.asset }}
+      RELEASE_TAG: ${{ matrix.release_tag }}
+      FIX_SHA: ${{ github.sha }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: This repository
+        uses: actions/checkout@v4
+        with:
+          path: fixfsrvi
+
+      - name: LarpCity ${{ matrix.upstream_tag }}
+        run: |
+          git clone --depth 1 --branch $env:UP_TAG https://github.com/larpcity/larp larp
+          $commit = (git -C larp rev-parse HEAD).Trim()
+          "UPSTREAM_COMMIT=$commit" | Add-Content $env:GITHUB_ENV
+          "upstream commit $commit"
+
+      - name: Apply the patch
+        run: ./fixfsrvi/apply.ps1 -Larp larp
+
+      - name: The upstream package of this version (what the installer checks for)
+        run: |
+          gh release download $env:UP_TAG --repo larpcity/larp --pattern $env:ASSET --dir upstream
+          Expand-Archive "upstream/$env:ASSET" upstream/files -Force
+          Write-Host '--- files in the package'
+          Get-ChildItem upstream/files -Recurse -File | ForEach-Object { '{0,12}  {1}' -f $_.Length, $_.FullName.Substring((Resolve-Path upstream/files).Path.Length + 1) }
+          $exes = @(Get-ChildItem upstream/files -Recurse -File -Filter larp.exe)
+          if ($exes.Count -eq 0) { throw 'no larp.exe in the upstream package' }
+          $exe = $exes | Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          if ($exes.Count -gt 1) { Write-Warning "more than one larp.exe in the package; using $($exe.FullName)" }
+          "BASE_EXE=$($exe.FullName)" | Add-Content $env:GITHUB_ENV
+          $dll = Get-ChildItem upstream/files -Recurse -File -Filter amd_fidelityfx_framegeneration_dx12.dll | Select-Object -First 1
+          $version = if ($dll) { $dll.VersionInfo.FileVersion } else { $null }
+          if ($version -match '^\d+\.\d+\.\d+\.\d+$') { "FSR_DLL_VERSION=$version" | Add-Content $env:GITHUB_ENV }
+
+      - name: Rust (the version the source pins)
+        working-directory: larp
+        run: rustup show
+
+      - name: Build
+        working-directory: larp
+        run: cargo build --release -p larp --locked
+
+      - name: Tests of the fix
+        working-directory: larp
+        run: cargo test -p larp-gpu --lib fgcar --locked
+
+      - name: Package
+        run: |
+          $params = @{
+            Exe = 'larp/target/release/larp.exe'
+            BaseExe = $env:BASE_EXE
+            UpstreamTag = $env:UP_TAG
+            UpstreamCommit = $env:UPSTREAM_COMMIT
+            FixCommit = $env:FIX_SHA
+            RunUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            Out = 'dist'
+          }
+          if ($env:FSR_DLL_VERSION) { $params.FsrDllVersion = $env:FSR_DLL_VERSION }
+          ./fixfsrvi/tools/make-package.ps1 @params
+
+      - name: Release
+        run: |
+          $tag = $env:RELEASE_TAG
+          $title = "FixFSRVI for LarpCity $env:UP_TAG (AMD) - preview"
+          if (gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null) { gh release delete $tag --repo $env:GITHUB_REPOSITORY --yes --cleanup-tag }
+          gh release create $tag --repo $env:GITHUB_REPOSITORY --target $env:FIX_SHA --title $title --notes-file dist/release-notes.md --prerelease "dist/FixFSRVI-$env:UP_TAG-amd.zip" dist/SHA256SUMS.txt
+
+      - name: Say so when it did not work
+        if: failure()
+        run: |
+          $title = "Cannot build FixFSRVI for LarpCity $env:UP_TAG"
+          $run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $open = gh issue list --repo $env:GITHUB_REPOSITORY --state open --limit 100 --json title | ConvertFrom-Json | Where-Object { $_.title -eq $title }
+          if ($open) { return }
+          $body = @"
+          The automatic build for LarpCity $env:UP_TAG failed: [the run]($run).
+
+          Most likely the code around one of the patch's hooks changed in that version, so
+          ``patches/larp-*.patch`` no longer applies or no longer compiles. The fix is a new
+          ``patches/larp-$env:UP_TAG.patch`` (see ``patches/README.md``). Close this issue
+          when it is done; until then this version is not tried again by itself.
+          "@
+          gh issue create --repo $env:GITHUB_REPOSITORY --title $title --body $body

@@ -25,35 +25,53 @@ patch's vehicle pass run over it, offline, on a GPU, with this repository's code
 v1.3.0). It is the same input, so the difference is only the patch. They are not a recording of
 the patched game; that has not been done.
 
-## Install (3 steps)
+## Download and install (no build needed)
 
-Needs Windows, the Rust toolchain LarpCity names, Visual Studio Build Tools and a Windows SDK
-(it has `dxc.exe`; `build.rs` uses it for AMD's patched passes, and the game's shaders are not
-involved).
+Take **`FixFSRVI-<version>-amd.zip`** from the [Releases](https://github.com/P2xe1/FixFSRVI/releases)
+page, for your LarpCity version (Windows AMD build).
 
-```powershell
-# 1. get LarpCity v1.3.0 and this patch
-git clone https://github.com/larpcity/larp
-git -C larp checkout v1.3.0
-git clone https://github.com/P2xe1/FixFSRVI
+1. Extract the zip into the folder that holds your `larp.exe` (the one with the `fsr` and
+   `dlss` folders, usually `Larp\bin`).
+2. Close the game, double-click **`install.bat`**.
+3. Start the game with FSR frame generation on.
 
-# 2. apply it (add -Check to only test whether it applies)
-.\FixFSRVI\apply.ps1 -Larp .\larp
+`uninstall.bat` puts your original `larp.exe` back. `install.bat` checks first that your
+`larp.exe` is exactly the LarpCity version the zip is for, and refuses otherwise; it keeps a
+backup of what it replaces. Only `larp.exe` is touched, so **no shader recompile**.
 
-# 3. build as usual
-cd larp
-cargo build --release -p larp --locked
-```
-
-Play with frame generation on and the generator set to FSR. It is on by default; `play.log`
-says so:
+`logs\play.log` shows it is on:
 
 ```
 FSR frame generation fixes: AMD's passes swapped for ours
 FSR frame generation vehicle pass: running (said once)
 ```
 
-To take it out again, check the tree out fresh (`git -C larp checkout . ; git -C larp clean -fd`).
+### New LarpCity versions come by themselves
+
+A GitHub Action looks for new LarpCity releases every 3 hours and builds a FixFSRVI release for
+each one: it applies the patch to that version's source, builds it, runs the tests and publishes
+the zip here as a **pre-release**. So the Releases page follows LarpCity (the newest stable
+version and the newest AMD pre-release). If a new version changes the code the patch hooks into,
+the build stops and an [issue](https://github.com/P2xe1/FixFSRVI/issues) says so until the patch
+is ported; there is no release for that version in the meantime.
+
+## Build it yourself instead
+
+Needs Windows, the Rust toolchain LarpCity names, Visual Studio Build Tools and a Windows SDK
+(it has `dxc.exe`; `build.rs` uses it for AMD's patched passes, and the game's shaders are not
+involved). `apply.ps1` picks the patch that fits the checked-out version:
+
+```powershell
+git clone https://github.com/larpcity/larp
+git -C larp checkout v1.3.0
+git clone https://github.com/P2xe1/FixFSRVI
+.\FixFSRVI\apply.ps1 -Larp .\larp          # add -Check to only test whether it applies
+cd larp
+cargo build --release -p larp --locked
+```
+
+Copy `target\release\larp.exe` over your `larp.exe` as LarpCity's own README says. To take the
+patch out of the source tree: `git -C larp checkout . ; git -C larp clean -fd`.
 
 ## Settings
 
@@ -90,6 +108,7 @@ All on by default. Set a variable to `0` to turn that part off.
 * **Cost.** On the author's machine (RX 7600M XT over Thunderbolt 3): about 3 to 4 ms of GPU time
   per generated frame while driving, about 0.6 ms on foot, roughly 70 to 80 MB of video
   memory (an estimate).
+* **The exe is built by CI, not by LarpCity.** It is the same source built with `cargo build --release -p larp --locked`, which is how LarpCity documents it, but it is not byte for byte the official `larp.exe` (the official build steps are not public). The installer therefore compares your `larp.exe` with the official one, not with this build.
 * **Tested on one machine.** The code comes from the build the author plays (LarpCity 1.2.4
   based, with later changes ported). It applies to **v1.3.0**, compiles there without
   warnings and its unit tests pass, but it has not been played on a v1.3.0 build.
@@ -121,12 +140,13 @@ stays in `ffx/`, but the pass is built with `LARP_NO_EDGE_FADE=1`, which turns t
 | `new-files/crates/larp-gpu/src/fgcar/` | The module and its tests. |
 | `new-files/crates/larp-gpu/ffx/` | The thirteen FidelityFX SDK v2.4.0 files the patched passes are built from (MIT, AMD). |
 | `new-files/patches/`, `new-files/tools/` | The patches that make them, and the script that applies them to an SDK checkout. |
-| `patches/0001-larp-hooks.patch` | The edits to existing LarpCity files. |
-| `BASE` | The LarpCity commit the patch was made against. |
+| `patches/larp-<version>.patch` | The edits to existing LarpCity files, one per LarpCity version that needs its own ([how](patches/README.md)). |
+| `package/`, `tools/make-package.ps1` | What goes into the player's zip (`install.bat`, `uninstall.bat`). |
+| `tools/detect-upstream.ps1`, `.github/workflows/build.yml` | The automatic build of a release for each new LarpCity version. |
 
 ## Verification
 
-On a clean `v1.3.0` checkout (`f2d29fe`) with `apply.ps1` applied (Windows, Rust 1.98.1):
+On clean `v1.3.0` (`f2d29fe`) and `v1.3.1-amd-rc.3` (`d61fde2`) checkouts with `apply.ps1` applied (Windows, Rust 1.98.1):
 
 * `cargo check -p larp-gpu --lib --tests --locked`: no errors, no warnings.
 * `cargo test -p larp-gpu --lib fgcar`: 3 passed, 1 ignored (it needs a real GPU and capture
