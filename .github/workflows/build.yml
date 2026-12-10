@@ -42,9 +42,9 @@ jobs:
           WANTED_TAG: ${{ inputs.tag }}
           FORCE: ${{ inputs.force }}
         run: |
-          $extra = @()
-          if ($env:WANTED_TAG) { $extra += @('-Tag', $env:WANTED_TAG) }
-          if ($env:FORCE -eq 'true') { $extra += '-Force' }
+          $extra = @{}
+          if ($env:WANTED_TAG) { $extra.Tag = $env:WANTED_TAG }
+          if ($env:FORCE -eq 'true') { $extra.Force = $true }
           ./tools/detect-upstream.ps1 @extra
 
   build:
