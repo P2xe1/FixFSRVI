@@ -1,0 +1,4 @@
+# AMD's SDK sources are CRLF: kept as they are, patches included.
+new-files/patches/*.patch -text
+new-files/crates/larp-gpu/ffx/Kits/** -text
+patches/0001-larp-hooks.patch -text
