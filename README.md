@@ -38,7 +38,7 @@ git -C larp checkout v1.3.0
 git clone https://github.com/P2xe1/FixFSRVI
 
 # 2. apply it (add -Check to only test whether it applies)
-.\FixFSRVIpply.ps1 -Larp .\larp
+.\FixFSRVI\apply.ps1 -Larp .\larp
 
 # 3. build as usual
 cd larp
